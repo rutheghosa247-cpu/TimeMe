@@ -1,0 +1,31 @@
+name: timeme
+description: Private, on-device travel time tracking.
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_local_notifications: 23.0.4
+  flutter_map: ^7.0.2
+  flutter_overlay_window: 1.0.2
+  geolocator: ^13.0.2
+  http: ^1.6.0
+  intl: ^0.19.0
+  latlong2: ^0.9.1
+  sensors_plus: 7.1.1
+  share_plus: ^10.1.4
+  shared_preferences: ^2.3.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/timeme-splash.png
