@@ -31,12 +31,6 @@
               android:resource="@style/NormalTheme"
               />
             <!-- The launcher entries are the two activity-aliases below. -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="timeme" android:host="login-callback" />
-            </intent-filter>
         </activity>
         <!-- Two launcher entries for the same activity, one per icon. Only one
              is enabled at a time: MainActivity switches them so the home-screen

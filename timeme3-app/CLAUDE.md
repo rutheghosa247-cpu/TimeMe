@@ -30,7 +30,7 @@ Before building something, ask: **does this make TimeMe's travel-time estimate m
 | Recognising repeated journeys (Home → Work) | ❌ Missing |
 | Personal travel-time prediction | ❌ Missing |
 | Live traffic / incidents / events | ❌ Missing |
-| Crowd (multi-user) estimates | ❌ Missing — trips stored as one JSON blob per user |
+| Crowd (multi-user) estimates | ❌ Missing — trips are now one row each in the server's `trips` table, but nothing aggregates them yet |
 | Departure planning ("leave by 7:40") | ❌ Missing |
 
 ## Roadmap (work in this order unless told otherwise)
@@ -39,10 +39,10 @@ Before building something, ask: **does this make TimeMe's travel-time estimate m
 2. **Stop deleting history.** `_pruneTrips` forces 1-day retention for signed-out users — this destroys prediction data. Remove that rule (respect only the user's chosen `retentionDays`).
 3. **Recognise repeated journeys.** Cluster trips by start/end proximity (~200 m) into named routes.
 4. **Personal estimate.** For a chosen A → B + mode, show median and range of the user's past trips, filtered/weighted by time-of-day, weekday and weather. Start with plain statistics; no ML until there's data to justify it.
-5. **Live traffic.** OSRM has no traffic. Evaluate traffic-aware routing providers (Google Routes, TomTom, HERE, Mapbox) for Nigerian coverage and cost. API keys must live server-side (Supabase Edge Function proxy), never in the app.
+5. **Live traffic.** OSRM has no traffic. Evaluate traffic-aware routing providers (Google Routes, TomTom, HERE, Mapbox) for Nigerian coverage and cost. API keys must live server-side (a proxy endpoint in the TimeMe API, `server/`), never in the app.
 6. **Weather → delay.** Learn each user's slowdown per mode in rain/heat from their history and apply it to the current forecast.
 7. **Incidents & events.** Traffic-incident feed + in-app user reports (road blocked, flooding, checkpoint, go-slow).
-8. **Crowd estimates.** Move trips from the `user_data.trips` JSON array into a proper `trips` table so data can be queried and aggregated (anonymised) across users.
+8. **Crowd estimates.** Trips are already stored one per row in the server's `trips` table (with mode, times and start/end coordinates as columns). Build anonymised cross-user aggregation on top of it.
 9. **Planning UX.** Show "≈ 42 min (usually 35 — +5 rain, +2 traffic)", "leave by" times, and alerts when conditions change a planned trip's ETA.
 
 Every estimate shown to users should say what it's based on and how confident it is. Never present a free-flow OSRM ETA as if it accounts for traffic.
@@ -53,7 +53,7 @@ Every estimate shown to users should say what it's based on and how confident it
 - Local storage: `shared_preferences` (JSON under keys `timeme.*.v1`).
 - Maps: `flutter_map` + OpenStreetMap tiles. Geocoding: Nominatim. Routing: `routing.openstreetmap.de` (OSRM; profiles `foot`, `bike`, `car`). Weather: Open-Meteo.
 - Location/sensors: `geolocator`, `sensors_plus`. Notifications: `flutter_local_notifications`, `firebase_messaging`. Android floating map: `flutter_overlay_window`.
-- Backend: **Supabase** (Auth, Postgres + RLS, Edge Functions in Deno/TypeScript, pg_cron). Push: Firebase Cloud Messaging.
+- Backend: **TimeMe API** in [server/](server/) — Node 22 + Fastify + Postgres 12, self-hosted on the itecony VPS at `https://api-v1-timeme.itecony.net` (pm2 + nginx). Own auth (scrypt passwords, JWT access + rotating refresh tokens, 6-digit email codes). Push: Firebase Cloud Messaging. App session in `flutter_secure_storage`.
 
 ## Code map
 
@@ -62,14 +62,12 @@ Every estimate shown to users should say what it's based on and how confident it
   - Routing / search: `_MapPage._searchPlaces`, `_loadRoutes`, `_fetchRoutesForProfile`.
   - Weather: `_refreshWeather`.
   - Cloud sync: `_activateAccount` (merge on sign-in), `_syncCloud` (serialised full-snapshot upload).
-- [lib/backend.dart](lib/backend.dart) — `TimeMeBackend` (Supabase calls) and `FirebaseSetup`.
+- [lib/backend.dart](lib/backend.dart) — `TimeMeBackend` (HTTP client for the TimeMe API: session storage/refresh, accounts, sync, export/delete) and `FirebaseSetup`.
 - [lib/pages/splash_page.dart](lib/pages/splash_page.dart) — 4-second "Welcome to TimeMe. Don't Just Travel." splash shown over the app at start.
 - [lib/services/app_icon.dart](lib/services/app_icon.dart) + `MainActivity.kt` — Android launcher icon and launch screen follow the app's light/dark mode (two `activity-alias` launcher entries, swapped when the user leaves the app).
 - [tool/app_icon/generate_app_icons.py](tool/app_icon/generate_app_icons.py) — generates every app icon (Android, iOS, web, notification) from one logo definition. Edit the logo there and re-run it; don't hand-edit the generated files.
 - [android/app/src/main/kotlin/com/example/timeme/MainActivity.kt](android/app/src/main/kotlin/com/example/timeme/MainActivity.kt) — native TTS method channel `com.example.timeme/navigation-speech` for voice directions.
-- [supabase/migrations/](supabase/migrations/) — tables `profiles`, `user_data`, `push_devices`, all with per-user RLS.
-- [supabase/functions/](supabase/functions/) — `export-my-data`, `delete-my-account` (JWT-verified), `weather-alerts` (cron-secret only).
-- [supabase/schedules/weather-alerts.sql](supabase/schedules/weather-alerts.sql) — 15-minute pg_cron job.
+- [server/](server/) — the TimeMe API. `src/routes/auth.ts` (sign-up, codes, sessions), `src/routes/me.ts` (profile, sync, weather location, push devices, export, delete), `src/weather.ts` (15-minute weather-alert job), `migrations/*.sql` (schema), `test/`, `deploy/` (VPS setup/deploy scripts, nginx, pm2). See [server/README.md](server/README.md).
 - [docs/BACKEND_AND_APIS.md](docs/BACKEND_AND_APIS.md) — backend/API overview.
 
 ### Structure direction
@@ -87,13 +85,13 @@ Run from `timeme3-app/`:
 ```powershell
 flutter pub get
 flutter analyze
-flutter test                      # no tests exist yet — add them under test/
+flutter test                      # tests live under test/
 flutter run -d <device-id> --dart-define-from-file=backend.json
 flutter run -d edge --web-port=8080 --dart-define-from-file=backend.json
 flutter build apk --debug
 ```
 
-Backend (Supabase CLI): `supabase db push`, `supabase functions deploy <name>` (`weather-alerts` uses `--no-verify-jwt`).
+Backend, from `server/`: `npm ci`, `npm run typecheck`, `npm test` (end-to-end tests need `TEST_DATABASE_URL` pointing at a `_test` database), `npm run migrate`, `npm start`. Deploy on the VPS with `deploy/deploy.sh`.
 
 The app runs without `backend.json`; account/cloud features are then disabled. Copy `backend.json.example` to set it up.
 
@@ -101,10 +99,10 @@ CI: `.github/workflows/android-apk.yml` at the repo root builds this app's debug
 
 ## Rules
 
-- **Secrets:** `backend.json`, `google-services.json`, `GoogleService-Info.plist` are gitignored — never commit them. Only the Supabase *publishable* key goes in the app. Service-role keys, FCM credentials, and any paid traffic/routing API keys live only in Supabase Edge Function secrets.
-- **Privacy:** location data is sensitive. Store only what predictions need, keep it per-user under RLS, anonymise before any cross-user aggregation, and keep account export/delete covering every new table/column. Turning a feature off must clear its stored location data (as weather alerts already do).
+- **Secrets:** `backend.json`, `google-services.json`, `GoogleService-Info.plist` and `server/.env` are gitignored — never commit them. The app holds only public config (`TIMEME_API_URL`, Firebase app options). Database password, JWT secret, SMTP and FCM credentials, and any paid traffic/routing API keys live only in the server's `.env` on the VPS (`/home/deploy/apps/TimeMe/shared/.env`).
+- **Privacy:** location data is sensitive. Store only what predictions need, keep every `/v1/me` query filtered by the signed-in user's id, anonymise before any cross-user aggregation, and keep account export/delete covering every new table/column. Turning a feature off must clear its stored location data (as weather alerts already do).
 - **Backward compatibility:** stored trips live on users' devices and in the cloud. New model fields must be optional in `fromJson`; never rename or remove existing JSON keys without a migration.
-- **Schema changes:** add a new timestamped file in `supabase/migrations/`; don't edit applied migrations. Every new table gets RLS policies.
+- **Schema changes:** add a new numbered file in `server/migrations/` (applied by `npm run migrate`); never edit an applied one. Every new per-user table gets `user_id ... references users (id) on delete cascade` so account deletion still removes everything, and must be added to `/v1/me/export`.
 - **External APIs:** keep request timeouts, handle failures gracefully (the app must still work offline/without a provider), send a `User-Agent`, and respect Nominatim/OSRM public-server usage policies (low volume, no bulk requests). Plan to move to a hosted/paid provider before scale.
 - **Tests:** prediction, clustering, and auto-detection logic must have unit tests. Keep that logic in pure Dart so it can be tested without devices.
 - **Testing on device:** follow [../TESTER_GUIDE.md](../TESTER_GUIDE.md); extend it when adding user-facing features.
@@ -114,7 +112,7 @@ CI: `.github/workflows/android-apk.yml` at the repo root builds this app's debug
 - Signed-out users' trips are pruned after 24 h (`_pruneTrips`) — conflicts with the vision; fix in roadmap step 2.
 - Colours and fonts follow the Teal & Sand brand. Colours that change with light/dark mode are palette getters in `main.dart` (`_paper`, `_ink`, `_accent`, `_hero`, `_onChrome`, …) backed by `lib/theme/app_palette.dart`; the welcome screen, sign-up screen and Android floating window use fixed `BrandColors`. Fonts (Oswald, Noto Serif Display ExtraCondensed, Noto Serif) are bundled in `assets/fonts/` with roles in `lib/theme/app_fonts.dart`. Use these rather than new hard-coded colours or font names. Norwester (brand logo face) is not bundled until its licence is confirmed; Oswald capitals stand in.
 - Settings rows for Location and Microphone have no actions. The Terms/Privacy/Website groups were removed until real pages exist.
-- Google/Apple sign-up (`SignUpChoicePage`) needs those providers enabled in the Supabase dashboard with `timeme://login-callback/` as a redirect URL.
+- Google/Apple sign-in are hidden: the TimeMe API doesn't support them yet. Email verification and password reset need SMTP settings in the server's `.env`; until then sign-up skips verification and reset returns 503.
 - `_AccountPage` widget is defined but never used.
 - Bus and Okada are routed with the car profile; bus ignores stops/schedules.
 - Cloud sync uploads the full trip array on every change (last write wins across devices).

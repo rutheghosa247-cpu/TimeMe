@@ -4,7 +4,9 @@ import '../theme/app_fonts.dart';
 import '../theme/app_palette.dart';
 
 /// How the user chose to create an account or sign in.
-enum SignUpChoice { google, apple, email, signIn }
+///
+/// Google and Apple sign-in are hidden until the TimeMe API supports them.
+enum SignUpChoice { email, signIn }
 
 // Always the light-mode brand look: a Teal screen with Sand highlights.
 const _navy = BrandColors.teal;
@@ -12,7 +14,6 @@ const _navyMid = BrandColors.tealDeep;
 const _cream = BrandColors.white;
 const _creamSoft = Color(0xFFDCE7E6);
 const _orange = BrandColors.sand;
-const _line = Color(0xFF3B7C81);
 
 /// Full-screen "choose how to sign up" screen, shown when the user taps
 /// Sign Up. Pops with the chosen [SignUpChoice], or null for "Not now".
@@ -131,23 +132,6 @@ class SignUpChoicePage extends StatelessWidget {
                         ),
                         const Spacer(flex: 3),
                         _ChoiceButton(
-                          label: 'Continue with Google',
-                          leading: const _LetterBadge('G'),
-                          background: _cream,
-                          foreground: BrandColors.tealNight,
-                          onPressed: () => choose(SignUpChoice.google),
-                        ),
-                        const SizedBox(height: 12),
-                        _ChoiceButton(
-                          label: 'Continue with Apple',
-                          leading: const Icon(Icons.apple, size: 22),
-                          background: Colors.black,
-                          foreground: Colors.white,
-                          border: _line,
-                          onPressed: () => choose(SignUpChoice.apple),
-                        ),
-                        const SizedBox(height: 12),
-                        _ChoiceButton(
                           label: 'Continue with email',
                           leading: const Icon(Icons.mail_outline, size: 21),
                           background: _orange,
@@ -190,14 +174,12 @@ class _ChoiceButton extends StatelessWidget {
     required this.background,
     required this.foreground,
     required this.onPressed,
-    this.border,
   });
 
   final String label;
   final Widget leading;
   final Color background;
   final Color foreground;
-  final Color? border;
   final VoidCallback onPressed;
 
   @override
@@ -209,7 +191,6 @@ class _ChoiceButton extends StatelessWidget {
           minimumSize: const Size.fromHeight(54),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(30),
-            side: border == null ? BorderSide.none : BorderSide(color: border!),
           ),
           textStyle: const TextStyle(
               fontFamily: AppFonts.ui, fontSize: 15, fontWeight: FontWeight.w600),
@@ -220,22 +201,6 @@ class _ChoiceButton extends StatelessWidget {
             Expanded(child: Text(label, textAlign: TextAlign.center)),
             const SizedBox(width: 28),
           ],
-        ),
-      );
-}
-
-class _LetterBadge extends StatelessWidget {
-  const _LetterBadge(this.letter);
-  final String letter;
-
-  @override
-  Widget build(BuildContext context) => Text(
-        letter,
-        style: const TextStyle(
-          fontFamily: 'Arial',
-          fontSize: 20,
-          fontWeight: FontWeight.w900,
-          color: Color(0xFF4285F4),
         ),
       );
 }

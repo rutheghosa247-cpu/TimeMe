@@ -51,10 +51,10 @@ def render_markdown(source: str) -> str:
             if language == "mermaid":
                 output.append(
                     '<div class="diagram"><strong>Request and data flow</strong>'
-                    '<div class="diagram-line">Flutter app ⇄ local cache and Supabase Auth</div>'
-                    '<div class="diagram-line">Flutter app ⇄ RLS-protected Postgres tables</div>'
-                    '<div class="diagram-line">Supabase Cron → weather Edge Function → Open-Meteo</div>'
-                    '<div class="diagram-line">Weather Edge Function → Firebase Cloud Messaging → device</div>'
+                    '<div class="diagram-line">Flutter app ⇄ local cache and secure session storage</div>'
+                    '<div class="diagram-line">Flutter app ⇄ nginx (api-v1-timeme.itecony.net) ⇄ timeme-api ⇄ Postgres</div>'
+                    '<div class="diagram-line">timeme-api → SMTP (6-digit codes)</div>'
+                    '<div class="diagram-line">timeme-api every 15 min → Open-Meteo → Firebase Cloud Messaging → device</div>'
                     '<div class="diagram-line">Flutter app → OpenStreetMap tiles, Nominatim, and routing API</div>'
                     '</div>'
                 )

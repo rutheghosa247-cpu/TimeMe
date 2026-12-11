@@ -1,93 +1,209 @@
-import 'package:flutter/foundation.dart';
-import 'package:firebase_core/firebase_core.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
+import 'dart:async';
+import 'dart:convert';
 
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:http/http.dart' as http;
+
+/// The signed-in TimeMe account.
+@immutable
+class BackendUser {
+  const BackendUser({required this.id, required this.email});
+
+  final String id;
+  final String email;
+
+  factory BackendUser.fromJson(Map<String, dynamic> json) => BackendUser(
+        id: json['id'] as String,
+        email: json['email'] as String? ?? '',
+      );
+
+  Map<String, dynamic> toJson() => {'id': id, 'email': email};
+}
+
+/// Sent on [TimeMeBackend.authChanges] when the session ends: the user signed
+/// out, deleted the account, or the session expired and could not be renewed.
+@immutable
+class BackendSignedOut {
+  const BackendSignedOut({this.expired = false});
+
+  /// True when the server rejected the session, not when the user chose to
+  /// sign out.
+  final bool expired;
+}
+
+/// An error from the TimeMe API. [message] is written for users.
+class BackendException implements Exception {
+  const BackendException(this.message, {this.code = 'error', this.status = 0});
+
+  final String message;
+
+  /// Stable machine-readable code from the API, e.g. `email_not_verified`.
+  final String code;
+  final int status;
+
+  @override
+  String toString() => message;
+}
+
+/// Result of [TimeMeBackend.signUp].
+@immutable
+class SignUpResult {
+  const SignUpResult.signedIn(BackendUser this.user) : needsVerification = false;
+  const SignUpResult.needsVerification()
+      : user = null,
+        needsVerification = true;
+
+  final BackendUser? user;
+
+  /// The server emailed a 6-digit code; call [TimeMeBackend.verifyEmail].
+  final bool needsVerification;
+}
+
+/// Client for the TimeMe API (`TIMEME_API_URL`, e.g.
+/// https://api-v1-timeme.itecony.net). Keeps the session in secure storage:
+/// the refresh token survives restarts, the short-lived access token is
+/// renewed when it runs out.
 class TimeMeBackend {
   TimeMeBackend._();
 
-  static const _url = String.fromEnvironment('SUPABASE_URL');
-  static const _publishableKey =
-      String.fromEnvironment('SUPABASE_PUBLISHABLE_KEY');
-  static bool initialized = false;
+  static const _apiUrl = String.fromEnvironment('TIMEME_API_URL');
+  static const _sessionKey = 'timeme.session.v1';
+  static const _timeout = Duration(seconds: 20);
+  static const _syncTimeout = Duration(seconds: 90);
 
-  static bool get isConfigured => _url.isNotEmpty && _publishableKey.isNotEmpty;
+  static const _storage = FlutterSecureStorage();
+  static final _client = http.Client();
+  static final _signedOut = StreamController<BackendSignedOut>.broadcast();
+
+  static bool initialized = false;
+  static BackendUser? _user;
+  static String? _refreshToken;
+  static String? _accessToken;
+  static DateTime _accessExpiresAt = DateTime.fromMillisecondsSinceEpoch(0);
+  static Future<void>? _refreshing;
+
+  static bool get isConfigured => _apiUrl.isNotEmpty;
+  static bool get isReady => isConfigured && initialized;
+
+  /// The signed-in user, restored from storage at start-up (works offline).
+  static BackendUser? get currentUser => isReady ? _user : null;
+
+  static Stream<BackendSignedOut> get authChanges => _signedOut.stream;
 
   static Future<void> initialize() async {
     if (!isConfigured) return;
-    await Supabase.initialize(url: _url, publishableKey: _publishableKey);
+    try {
+      final raw = await _storage.read(key: _sessionKey);
+      if (raw != null) {
+        final json = jsonDecode(raw) as Map<String, dynamic>;
+        _refreshToken = json['refresh_token'] as String?;
+        _user = BackendUser.fromJson(
+          Map<String, dynamic>.from(json['user'] as Map),
+        );
+      }
+    } catch (error) {
+      debugPrint('Stored TimeMe session was unreadable: $error');
+      await _storage.delete(key: _sessionKey);
+    }
     initialized = true;
   }
 
-  static SupabaseClient get client => Supabase.instance.client;
-  static bool get isReady => isConfigured && initialized;
-  static User? get currentUser => isReady ? client.auth.currentUser : null;
+  // --- accounts ---
 
-  static Stream<AuthState> get authChanges => client.auth.onAuthStateChange;
-
-  static Future<AuthResponse> signUp({
+  static Future<SignUpResult> signUp({
     required String email,
     required String password,
     required String displayName,
-  }) =>
-      client.auth.signUp(
-        email: email,
-        password: password,
-        data: {'display_name': displayName.trim()},
-        emailRedirectTo: kIsWeb ? Uri.base.origin : 'timeme://login-callback/',
-      );
+  }) async {
+    final json = await _send('POST', '/v1/auth/signup', body: {
+      'email': email.trim(),
+      'password': password,
+      'display_name': displayName.trim(),
+    });
+    if (json['status'] == 'verification_required') {
+      return const SignUpResult.needsVerification();
+    }
+    return SignUpResult.signedIn(await _startSession(json['session']));
+  }
 
-  static Future<AuthResponse> signIn({
+  /// Throws [BackendException] with code `email_not_verified` when the email
+  /// still needs its code; the server has then emailed a new one.
+  static Future<BackendUser> signIn({
     required String email,
     required String password,
-  }) =>
-      client.auth.signInWithPassword(email: email, password: password);
+  }) async {
+    final json = await _send('POST', '/v1/auth/login',
+        body: {'email': email.trim(), 'password': password});
+    return _startSession(json['session']);
+  }
 
-  /// Opens the provider's sign-in page. The session arrives later through
-  /// [authChanges] once the browser redirects back to the app. The provider
-  /// must be enabled in the Supabase dashboard (Authentication > Providers)
-  /// and `timeme://login-callback/` added to its redirect URLs.
-  static Future<bool> signInWithProvider(OAuthProvider provider) =>
-      client.auth.signInWithOAuth(
-        provider,
-        redirectTo: kIsWeb ? Uri.base.origin : 'timeme://login-callback/',
-      );
+  static Future<BackendUser> verifyEmail({
+    required String email,
+    required String code,
+  }) async {
+    final json = await _send('POST', '/v1/auth/verify-email',
+        body: {'email': email.trim(), 'code': code.trim()});
+    return _startSession(json['session']);
+  }
 
-  static Future<void> signOut() => client.auth.signOut();
+  static Future<void> resendVerificationCode(String email) =>
+      _send('POST', '/v1/auth/resend-code', body: {'email': email.trim()});
 
-  static Future<void> resetPassword(String email) =>
-      client.auth.resetPasswordForEmail(
-        email.trim(),
-        redirectTo: kIsWeb ? Uri.base.origin : 'timeme://login-callback/',
-      );
+  /// Emails a 6-digit code for [resetPassword].
+  static Future<void> requestPasswordReset(String email) =>
+      _send('POST', '/v1/auth/password/forgot', body: {'email': email.trim()});
+
+  /// Sets a new password with the emailed code, signs out other devices and
+  /// signs this one in.
+  static Future<BackendUser> resetPassword({
+    required String email,
+    required String code,
+    required String newPassword,
+  }) async {
+    final json = await _send('POST', '/v1/auth/password/reset', body: {
+      'email': email.trim(),
+      'code': code.trim(),
+      'password': newPassword,
+    });
+    return _startSession(json['session']);
+  }
+
+  static Future<void> signOut() async {
+    final token = _refreshToken;
+    if (token != null) {
+      try {
+        await _send('POST', '/v1/auth/logout', body: {'refresh_token': token});
+      } catch (_) {
+        // Signing out must work offline; the server token then just expires.
+      }
+    }
+    await _endSession(expired: false);
+  }
+
+  // --- account data (all for the signed-in user) ---
 
   static Future<Map<String, dynamic>?> loadProfile(String userId) async {
-    final row = await client
-        .from('profiles')
-        .select('display_name, goal_minutes')
-        .eq('user_id', userId)
-        .maybeSingle();
-    return row;
+    final json = await _send('GET', '/v1/me/profile', auth: true);
+    return _objectOrNull(json['profile']);
   }
 
   static Future<void> saveProfile({
     required String userId,
     required String displayName,
     required int goalMinutes,
-  }) async {
-    await client.from('profiles').upsert({
-      'user_id': userId,
-      'display_name': displayName.trim(),
-      'goal_minutes': goalMinutes.clamp(1, 1440),
-      'updated_at': DateTime.now().toUtc().toIso8601String(),
-    });
-  }
+  }) =>
+      _send('PUT', '/v1/me/profile', auth: true, body: {
+        'display_name': displayName.trim(),
+        'goal_minutes': goalMinutes.clamp(1, 1440),
+      });
 
+  /// The cloud copy (`trips`, `active_trip`, `settings`, `selected_mode`), or
+  /// null when the account has none yet.
   static Future<Map<String, dynamic>?> loadSnapshot(String userId) async {
-    return client
-        .from('user_data')
-        .select('trips, active_trip, settings, selected_mode')
-        .eq('user_id', userId)
-        .maybeSingle();
+    final json = await _send('GET', '/v1/me/data', auth: true);
+    return _objectOrNull(json['data']);
   }
 
   static Future<void> saveSnapshot({
@@ -96,70 +212,173 @@ class TimeMeBackend {
     required Map<String, dynamic> settings,
     required Map<String, dynamic>? activeTrip,
     required String selectedMode,
-  }) async {
-    await client.from('user_data').upsert({
-      'user_id': userId,
-      'trips': trips,
-      'active_trip': activeTrip,
-      'settings': settings,
-      'selected_mode': selectedMode,
-      'weather_alerts_enabled': settings['weatherAlerts'] == true,
-      'updated_at': DateTime.now().toUtc().toIso8601String(),
-    });
-  }
+  }) =>
+      _send(
+        'PUT',
+        '/v1/me/data',
+        auth: true,
+        timeout: _syncTimeout,
+        body: {
+          'trips': trips,
+          'settings': settings,
+          'active_trip': activeTrip,
+          'selected_mode': selectedMode,
+        },
+      );
 
   static Future<void> updateWeatherLocation({
     required String userId,
     required double latitude,
     required double longitude,
     required bool enabled,
-  }) async {
-    await client.from('user_data').upsert({
-      'user_id': userId,
-      'weather_alerts_enabled': enabled,
-      'current_latitude': enabled ? latitude : null,
-      'current_longitude': enabled ? longitude : null,
-      'location_updated_at': enabled
-          ? DateTime.now().toUtc().toIso8601String()
-          : null,
-      'updated_at': DateTime.now().toUtc().toIso8601String(),
-    });
-  }
+  }) =>
+      _send('PUT', '/v1/me/weather-location', auth: true, body: {
+        'enabled': enabled,
+        if (enabled) 'latitude': latitude,
+        if (enabled) 'longitude': longitude,
+      });
 
   static Future<void> savePushToken({
     required String userId,
     required String token,
     required String platform,
-  }) async {
-    await client.from('push_devices').upsert({
-      'user_id': userId,
-      'token': token,
-      'platform': platform,
-      'updated_at': DateTime.now().toUtc().toIso8601String(),
-    }, onConflict: 'token');
-  }
+  }) =>
+      _send('PUT', '/v1/me/push-devices',
+          auth: true, body: {'token': token, 'platform': platform});
 
-  static Future<void> removePushTokens(String userId) async {
-    await client.from('push_devices').delete().eq('user_id', userId);
-  }
+  static Future<void> removePushTokens(String userId) =>
+      _send('DELETE', '/v1/me/push-devices', auth: true);
 
-  static Future<Map<String, dynamic>> exportAccountData() async {
-    final response = await client.functions.invoke('export-my-data');
-    if (response.status < 200 || response.status >= 300) {
-      throw StateError('Account export failed (${response.status}).');
-    }
-    final data = response.data;
-    if (data is Map<String, dynamic>) return data;
-    throw const FormatException('The account export returned invalid data.');
-  }
+  static Future<Map<String, dynamic>> exportAccountData() =>
+      _send('GET', '/v1/me/export', auth: true, timeout: _syncTimeout);
 
   static Future<void> deleteAccount() async {
-    final response = await client.functions.invoke('delete-my-account');
-    if (response.status < 200 || response.status >= 300) {
-      throw StateError('Account deletion failed (${response.status}).');
-    }
-    await client.auth.signOut();
+    await _send('DELETE', '/v1/me', auth: true);
+    await _endSession(expired: false);
   }
+
+  // --- session handling ---
+
+  static Future<BackendUser> _startSession(Object? raw) async {
+    final session = _objectOrNull(raw);
+    if (session == null) {
+      throw const BackendException('The server sent an unexpected answer.');
+    }
+    _accessToken = session['access_token'] as String;
+    _refreshToken = session['refresh_token'] as String;
+    final ttl = (session['expires_in'] as num?)?.toInt() ?? 900;
+    _accessExpiresAt = DateTime.now().add(Duration(seconds: ttl));
+    _user = BackendUser.fromJson(
+      Map<String, dynamic>.from(session['user'] as Map),
+    );
+    await _storage.write(
+      key: _sessionKey,
+      value: jsonEncode({'refresh_token': _refreshToken, 'user': _user!.toJson()}),
+    );
+    return _user!;
+  }
+
+  static Future<void> _endSession({required bool expired}) async {
+    final hadUser = _user != null;
+    _user = null;
+    _accessToken = null;
+    _refreshToken = null;
+    _accessExpiresAt = DateTime.fromMillisecondsSinceEpoch(0);
+    await _storage.delete(key: _sessionKey);
+    if (hadUser) _signedOut.add(BackendSignedOut(expired: expired));
+  }
+
+  /// Swaps the refresh token for a new pair; one refresh at a time.
+  static Future<void> _refresh() => _refreshing ??= () async {
+        try {
+          final token = _refreshToken;
+          if (token == null) {
+            throw const BackendException('Sign in required.',
+                code: 'unauthorized', status: 401);
+          }
+          try {
+            final json = await _send('POST', '/v1/auth/refresh',
+                body: {'refresh_token': token});
+            await _startSession(json['session']);
+          } on BackendException catch (error) {
+            if (error.status == 401) await _endSession(expired: true);
+            rethrow;
+          }
+        } finally {
+          _refreshing = null;
+        }
+      }();
+
+  static Future<String> _validAccessToken() async {
+    final soon = DateTime.now().add(const Duration(seconds: 30));
+    if (_accessToken == null || _accessExpiresAt.isBefore(soon)) {
+      await _refresh();
+    }
+    return _accessToken!;
+  }
+
+  static Future<Map<String, dynamic>> _send(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    bool auth = false,
+    Duration timeout = _timeout,
+    bool retried = false,
+  }) async {
+    if (!isConfigured) {
+      throw const BackendException('Accounts are not set up in this build.');
+    }
+    final headers = <String, String>{
+      if (body != null) 'Content-Type': 'application/json',
+      if (auth) 'Authorization': 'Bearer ${await _validAccessToken()}',
+    };
+    final request = http.Request(method, Uri.parse('$_apiUrl$path'))
+      ..headers.addAll(headers);
+    if (body != null) request.body = jsonEncode(body);
+
+    final http.Response response;
+    try {
+      response = await http.Response.fromStream(
+        await _client.send(request).timeout(timeout),
+      ).timeout(timeout);
+    } on TimeoutException {
+      throw const BackendException(
+          'TimeMe took too long to answer. Check your connection and try again.',
+          code: 'timeout');
+    } catch (_) {
+      throw const BackendException(
+          'Could not reach TimeMe. Check your internet connection.',
+          code: 'network');
+    }
+
+    Map<String, dynamic> json = const {};
+    if (response.body.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map) json = Map<String, dynamic>.from(decoded);
+      } catch (_) {
+        // Non-JSON error page from a proxy; handled below by status.
+      }
+    }
+    if (response.statusCode >= 200 && response.statusCode < 300) return json;
+
+    // Access token rejected (e.g. server restarted with a new secret): renew
+    // once and retry.
+    if (auth && response.statusCode == 401 && !retried) {
+      _accessToken = null;
+      return _send(method, path,
+          body: body, auth: auth, timeout: timeout, retried: true);
+    }
+    throw BackendException(
+      json['message'] as String? ??
+          'TimeMe could not complete the request (${response.statusCode}).',
+      code: json['error'] as String? ?? 'http_${response.statusCode}',
+      status: response.statusCode,
+    );
+  }
+
+  static Map<String, dynamic>? _objectOrNull(Object? value) =>
+      value is Map ? Map<String, dynamic>.from(value) : null;
 }
 
 @immutable

@@ -18,7 +18,6 @@ import 'package:latlong2/latlong.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 import 'backend.dart';
 import 'models/active_trip.dart';
 import 'models/app_settings.dart';
@@ -548,7 +547,7 @@ class _TimeMeHomeState extends State<TimeMeHome> with WidgetsBindingObserver {
   StreamSubscription<UserAccelerometerEvent>? _motionSubscription;
   StreamSubscription<GyroscopeEvent>? _rotationSubscription;
   StreamSubscription<dynamic>? _overlayMessages;
-  StreamSubscription<AuthState>? _authChanges;
+  StreamSubscription<BackendSignedOut>? _authChanges;
   StreamSubscription<String>? _pushTokenChanges;
   StreamSubscription<RemoteMessage>? _foregroundMessages;
   Timer? _clock;
@@ -625,25 +624,22 @@ class _TimeMeHomeState extends State<TimeMeHome> with WidgetsBindingObserver {
     }
   }
 
-  void _handleAuthChange(AuthState state) {
-    final user = state.session?.user;
-    if (user != null) {
-      unawaited(_activateAccount(user));
-    }
-    if (state.event == AuthChangeEvent.passwordRecovery) {
-      unawaited(_showPasswordUpdateDialog());
-    } else if (state.event == AuthChangeEvent.signedOut && mounted) {
-      setState(() {
-        _isSignedUp = false;
-        _authUserId = null;
-        _accountEmail = '';
-        _liveMapOnly = false;
-        _showWelcome = true;
-      });
+  /// The session ended: signed out, account deleted, or expired on the server.
+  void _handleSignedOut(BackendSignedOut event) {
+    if (!mounted) return;
+    setState(() {
+      _isSignedUp = false;
+      _authUserId = null;
+      _accountEmail = '';
+      _liveMapOnly = false;
+      _showWelcome = true;
+    });
+    if (event.expired) {
+      _notice('Your TimeMe session expired. Sign in again to keep syncing.');
     }
   }
 
-  Future<void> _activateAccount(User user) async {
+  Future<void> _activateAccount(BackendUser user) async {
     if (_authUserId == user.id && _isSignedUp) return;
     if (_accountLoadingId == user.id) return;
     _accountLoadingId = user.id;
@@ -703,7 +699,7 @@ class _TimeMeHomeState extends State<TimeMeHome> with WidgetsBindingObserver {
       final hasLocalOnlyData = snapshot != null &&
           (_trips.length != (snapshot['trips'] as List<dynamic>? ?? []).length ||
               (snapshot['active_trip'] == null && localActiveTrip != null));
-      _accountEmail = user.email ?? '';
+      _accountEmail = user.email;
       _authUserId = user.id;
       _isSignedUp = true;
       _showWelcome = false;
@@ -736,7 +732,7 @@ class _TimeMeHomeState extends State<TimeMeHome> with WidgetsBindingObserver {
       if (mounted) setState(() {});
     } catch (error) {
       _authUserId = user.id;
-      _accountEmail = user.email ?? '';
+      _accountEmail = user.email;
       _isSignedUp = true;
       if (mounted) {
         setState(() {});
@@ -852,26 +848,22 @@ class _TimeMeHomeState extends State<TimeMeHome> with WidgetsBindingObserver {
       if (choice == null || !mounted) return;
       if (!TimeMeBackend.isReady) {
         _notice(
-          'Accounts are not set up in this build yet. Connect a Supabase project using SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY to enable them.',
+          'Accounts are not set up in this build yet. Set TIMEME_API_URL in backend.json to enable them.',
         );
         return;
       }
-      switch (choice) {
-        case SignUpChoice.google:
-          await _signInWithProvider(OAuthProvider.google, 'Google');
-        case SignUpChoice.apple:
-          await _signInWithProvider(OAuthProvider.apple, 'Apple');
-        case SignUpChoice.email:
-        case SignUpChoice.signIn:
-          await showDialog<void>(
-            context: context,
-            builder: (context) => _AuthenticationDialog(
-              startWithSignIn: choice == SignUpChoice.signIn,
-              onSubmit: _submitAuthentication,
-              onResetPassword: _sendPasswordReset,
-            ),
-          );
-      }
+      await showDialog<void>(
+        context: context,
+        builder: (context) => _AuthenticationDialog(
+          startWithSignIn: choice == SignUpChoice.signIn,
+          onSignUp: _signUp,
+          onSignIn: _signIn,
+          onVerifyEmail: _verifyEmail,
+          onResendCode: TimeMeBackend.resendVerificationCode,
+          onRequestReset: TimeMeBackend.requestPasswordReset,
+          onResetPassword: _resetPassword,
+        ),
+      );
       return;
     }
     final nameController = TextEditingController(text: _name);
@@ -885,7 +877,7 @@ class _TimeMeHomeState extends State<TimeMeHome> with WidgetsBindingObserver {
           children: [
             Align(
               alignment: Alignment.centerLeft,
-              child: Text('Signed in as ${user.email ?? _accountEmail}'),
+              child: Text('Signed in as ${user.email}'),
             ),
             const SizedBox(height: 16),
             TextField(
@@ -930,77 +922,42 @@ class _TimeMeHomeState extends State<TimeMeHome> with WidgetsBindingObserver {
     goalController.dispose();
   }
 
-  Future<void> _signInWithProvider(OAuthProvider provider, String name) async {
-    try {
-      final launched = await TimeMeBackend.signInWithProvider(provider);
-      if (!launched && mounted) _notice('Could not open $name sign-in.');
-    } catch (error) {
-      if (mounted) _notice('$name sign-in is not available yet: $error');
-    }
-  }
-
-  Future<bool> _submitAuthentication({
-    required bool createAccount,
+  /// Returns false when the server emailed a verification code instead of
+  /// signing in.
+  Future<bool> _signUp({
     required String displayName,
     required String email,
     required String password,
   }) async {
-    if (createAccount) {
-      final response = await TimeMeBackend.signUp(
-        email: email,
-        password: password,
-        displayName: displayName,
-      );
-      if (response.session == null) {
-        _notice('Check your email to confirm your account, then sign in.');
-        return true;
-      }
-      final user = response.user;
-      if (user != null) await _activateAccount(user);
-      return true;
-    }
-    final response = await TimeMeBackend.signIn(email: email, password: password);
-    final user = response.user;
-    if (user != null) await _activateAccount(user);
-    return user != null;
-  }
-
-  Future<void> _sendPasswordReset(String email) async {
-    await TimeMeBackend.resetPassword(email);
-    if (mounted) _notice('Password reset instructions sent to $email.');
-  }
-
-  Future<void> _showPasswordUpdateDialog() async {
-    if (!mounted) return;
-    final password = TextEditingController();
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Choose a new password'),
-        content: TextField(
-          controller: password,
-          obscureText: true,
-          decoration: const InputDecoration(labelText: 'New password'),
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () async {
-              try {
-                await TimeMeBackend.client.auth.updateUser(
-                  UserAttributes(password: password.text),
-                );
-                if (dialogContext.mounted) Navigator.pop(dialogContext);
-                if (mounted) _notice('Your password was updated.');
-              } catch (error) {
-                if (mounted) _notice('Could not update password: $error');
-              }
-            },
-            child: const Text('Update password'),
-          ),
-        ],
-      ),
+    final result = await TimeMeBackend.signUp(
+      email: email,
+      password: password,
+      displayName: displayName,
     );
-    password.dispose();
+    final user = result.user;
+    if (user == null) return false;
+    await _activateAccount(user);
+    return true;
+  }
+
+  Future<void> _signIn(String email, String password) async {
+    final user = await TimeMeBackend.signIn(email: email, password: password);
+    await _activateAccount(user);
+  }
+
+  Future<void> _verifyEmail(String email, String code) async {
+    final user = await TimeMeBackend.verifyEmail(email: email, code: code);
+    await _activateAccount(user);
+  }
+
+  Future<void> _resetPassword(String email, String code, String password) async {
+    final user = await TimeMeBackend.resetPassword(
+      email: email,
+      code: code,
+      newPassword: password,
+    );
+    await _activateAccount(user);
+    if (mounted) _notice('Your password was changed. Other devices were signed out.');
   }
 
   Future<void> _exportAccountData() async {
@@ -1159,7 +1116,7 @@ class _TimeMeHomeState extends State<TimeMeHome> with WidgetsBindingObserver {
               .addPostFrameCallback((_) => _notice(loadNotice));
         }
         if (TimeMeBackend.isReady && _authChanges == null) {
-          _authChanges = TimeMeBackend.authChanges.listen(_handleAuthChange);
+          _authChanges = TimeMeBackend.authChanges.listen(_handleSignedOut);
         }
         if (_settings.weatherAlerts && !_notificationsAllowed) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -4936,20 +4893,33 @@ class _SettingsPage extends StatelessWidget {
       );
 }
 
+enum _AuthStep { create, signIn, verifyEmail, resetPassword }
+
+/// Sign-up / sign-in dialog. Email verification and password reset use
+/// 6-digit codes sent by email and typed in here.
 class _AuthenticationDialog extends StatefulWidget {
   const _AuthenticationDialog({
     this.startWithSignIn = false,
-    required this.onSubmit,
+    required this.onSignUp,
+    required this.onSignIn,
+    required this.onVerifyEmail,
+    required this.onResendCode,
+    required this.onRequestReset,
     required this.onResetPassword,
   });
 
+  /// Returns false when a verification code was emailed instead.
   final Future<bool> Function({
-    required bool createAccount,
     required String displayName,
     required String email,
     required String password,
-  }) onSubmit;
-  final Future<void> Function(String email) onResetPassword;
+  }) onSignUp;
+  final Future<void> Function(String email, String password) onSignIn;
+  final Future<void> Function(String email, String code) onVerifyEmail;
+  final Future<void> Function(String email) onResendCode;
+  final Future<void> Function(String email) onRequestReset;
+  final Future<void> Function(String email, String code, String password)
+      onResetPassword;
   final bool startWithSignIn;
 
   @override
@@ -4960,7 +4930,9 @@ class _AuthenticationDialogState extends State<_AuthenticationDialog> {
   final _name = TextEditingController();
   final _email = TextEditingController();
   final _password = TextEditingController();
-  late bool _creating = !widget.startWithSignIn;
+  final _code = TextEditingController();
+  late _AuthStep _step =
+      widget.startWithSignIn ? _AuthStep.signIn : _AuthStep.create;
   bool _busy = false;
   String? _error;
   String? _message;
@@ -4970,39 +4942,36 @@ class _AuthenticationDialogState extends State<_AuthenticationDialog> {
     _name.dispose();
     _email.dispose();
     _password.dispose();
+    _code.dispose();
     super.dispose();
   }
 
-  Future<void> _submit() async {
-    if (_email.text.trim().isEmpty || _password.text.isEmpty) {
-      setState(() => _error = 'Enter your email and password.');
-      return;
-    }
-    if (_creating && _name.text.trim().isEmpty) {
-      setState(() => _error = 'Enter a display name.');
-      return;
-    }
-    if (_creating && _password.text.length < 8) {
-      setState(() => _error = 'Use a password with at least 8 characters.');
-      return;
-    }
+  String get _emailText => _email.text.trim();
+
+  void _goTo(_AuthStep step, {String? message}) => setState(() {
+        _step = step;
+        _error = null;
+        _message = message;
+        _code.clear();
+        if (step == _AuthStep.resetPassword) _password.clear();
+      });
+
+  /// Runs [action] with the busy spinner; shows its error in the dialog.
+  Future<void> _run(Future<void> Function() action) async {
     setState(() {
       _busy = true;
       _error = null;
       _message = null;
     });
     try {
-      final accepted = await widget.onSubmit(
-        createAccount: _creating,
-        displayName: _name.text,
-        email: _email.text.trim(),
-        password: _password.text,
-      );
+      await action();
+    } on BackendException catch (error) {
       if (!mounted) return;
-      if (accepted) {
-        Navigator.pop(context);
+      if (error.code == 'email_not_verified') {
+        _goTo(_AuthStep.verifyEmail,
+            message: 'Confirm your email first. We sent a new code to $_emailText.');
       } else {
-        setState(() => _error = 'TimeMe could not sign you in. Try again.');
+        setState(() => _error = error.message);
       }
     } catch (error) {
       if (mounted) setState(() => _error = error.toString());
@@ -5011,106 +4980,219 @@ class _AuthenticationDialogState extends State<_AuthenticationDialog> {
     }
   }
 
-  Future<void> _resetPassword() async {
-    final email = _email.text.trim();
-    if (email.isEmpty) {
+  String? _checkCode() {
+    final code = _code.text.replaceAll(RegExp(r'\s'), '');
+    if (!RegExp(r'^\d{6}$').hasMatch(code)) {
+      setState(() => _error = 'Enter the 6-digit code from the email.');
+      return null;
+    }
+    return code;
+  }
+
+  Future<void> _submit() async {
+    switch (_step) {
+      case _AuthStep.create:
+      case _AuthStep.signIn:
+        final creating = _step == _AuthStep.create;
+        if (_emailText.isEmpty || _password.text.isEmpty) {
+          setState(() => _error = 'Enter your email and password.');
+          return;
+        }
+        if (creating && _name.text.trim().isEmpty) {
+          setState(() => _error = 'Enter a display name.');
+          return;
+        }
+        if (creating && _password.text.length < 8) {
+          setState(() => _error = 'Use a password with at least 8 characters.');
+          return;
+        }
+        await _run(() async {
+          if (creating) {
+            final signedIn = await widget.onSignUp(
+              displayName: _name.text,
+              email: _emailText,
+              password: _password.text,
+            );
+            if (!mounted) return;
+            if (signedIn) {
+              Navigator.pop(context);
+            } else {
+              _goTo(_AuthStep.verifyEmail,
+                  message: 'We sent a 6-digit code to $_emailText.');
+            }
+          } else {
+            await widget.onSignIn(_emailText, _password.text);
+            if (mounted) Navigator.pop(context);
+          }
+        });
+      case _AuthStep.verifyEmail:
+        final code = _checkCode();
+        if (code == null) return;
+        await _run(() async {
+          await widget.onVerifyEmail(_emailText, code);
+          if (mounted) Navigator.pop(context);
+        });
+      case _AuthStep.resetPassword:
+        final code = _checkCode();
+        if (code == null) return;
+        if (_password.text.length < 8) {
+          setState(() => _error = 'Use a password with at least 8 characters.');
+          return;
+        }
+        await _run(() async {
+          await widget.onResetPassword(_emailText, code, _password.text);
+          if (mounted) Navigator.pop(context);
+        });
+    }
+  }
+
+  Future<void> _forgotPassword() async {
+    if (_emailText.isEmpty) {
       setState(() => _error = 'Enter your email address first.');
       return;
     }
-    setState(() {
-      _busy = true;
-      _error = null;
-      _message = null;
-    });
-    try {
-      await widget.onResetPassword(email);
+    await _run(() async {
+      await widget.onRequestReset(_emailText);
       if (mounted) {
-        setState(() => _message = 'Password reset instructions were sent.');
+        _goTo(_AuthStep.resetPassword,
+            message: 'If $_emailText has an account, we sent it a 6-digit code.');
       }
-    } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+    });
   }
 
+  Future<void> _resend() => _run(() async {
+        if (_step == _AuthStep.resetPassword) {
+          await widget.onRequestReset(_emailText);
+        } else {
+          await widget.onResendCode(_emailText);
+        }
+        if (mounted) setState(() => _message = 'We sent a new code to $_emailText.');
+      });
+
   @override
-  Widget build(BuildContext context) => AlertDialog(
-        title: Text(_creating ? 'Create your TimeMe account' : 'Sign in'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (_creating)
-                TextField(
-                  controller: _name,
-                  textCapitalization: TextCapitalization.words,
-                  decoration: const InputDecoration(labelText: 'Display name'),
-                ),
+  Widget build(BuildContext context) {
+    final step = _step;
+    final enteringCode =
+        step == _AuthStep.verifyEmail || step == _AuthStep.resetPassword;
+    final title = switch (step) {
+      _AuthStep.create => 'Create your TimeMe account',
+      _AuthStep.signIn => 'Sign in',
+      _AuthStep.verifyEmail => 'Confirm your email',
+      _AuthStep.resetPassword => 'Choose a new password',
+    };
+    final submitLabel = switch (step) {
+      _AuthStep.create => 'Sign up',
+      _AuthStep.signIn => 'Sign in',
+      _AuthStep.verifyEmail => 'Confirm',
+      _AuthStep.resetPassword => 'Save password',
+    };
+    return AlertDialog(
+      title: Text(title),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (step == _AuthStep.create)
+              TextField(
+                controller: _name,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(labelText: 'Display name'),
+              ),
+            if (!enteringCode)
               TextField(
                 controller: _email,
                 keyboardType: TextInputType.emailAddress,
                 autofillHints: const [AutofillHints.email],
                 decoration: const InputDecoration(labelText: 'Email'),
               ),
+            if (enteringCode)
+              TextField(
+                controller: _code,
+                keyboardType: TextInputType.number,
+                autofillHints: const [AutofillHints.oneTimeCode],
+                maxLength: 6,
+                decoration: const InputDecoration(
+                  labelText: '6-digit code',
+                  counterText: '',
+                ),
+                onSubmitted: (_) => _submit(),
+              ),
+            if (step != _AuthStep.verifyEmail)
               TextField(
                 controller: _password,
                 obscureText: true,
                 autofillHints: [
-                  _creating ? AutofillHints.newPassword : AutofillHints.password,
+                  step == _AuthStep.signIn
+                      ? AutofillHints.password
+                      : AutofillHints.newPassword,
                 ],
                 decoration: InputDecoration(
-                  labelText: 'Password',
-                  helperText: _creating ? 'Use at least 8 characters.' : null,
+                  labelText:
+                      step == _AuthStep.resetPassword ? 'New password' : 'Password',
+                  helperText:
+                      step == _AuthStep.signIn ? null : 'Use at least 8 characters.',
                 ),
                 onSubmitted: (_) => _submit(),
               ),
-              if (!_creating)
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton(
-                    onPressed: _busy ? null : _resetPassword,
-                    child: const Text('Forgot password?'),
-                  ),
+            if (step == _AuthStep.signIn)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: _busy ? null : _forgotPassword,
+                  child: const Text('Forgot password?'),
                 ),
-              if (_error != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Text(_error!,
-                      style: const TextStyle(color: _red, fontSize: 12)),
+              ),
+            if (enteringCode)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: _busy ? null : _resend,
+                  child: const Text('Send a new code'),
                 ),
-              if (_message != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Text(_message!,
-                      style: TextStyle(color: _forest, fontSize: 12)),
-                ),
-            ],
-          ),
+              ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(_error!,
+                    style: const TextStyle(color: _red, fontSize: 12)),
+              ),
+            if (_message != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(_message!,
+                    style: TextStyle(color: _forest, fontSize: 12)),
+              ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: _busy
-                ? null
-                : () => setState(() {
-                      _creating = !_creating;
-                      _error = null;
-                      _message = null;
-                    }),
-            child: Text(_creating ? 'I already have an account' : 'Create account'),
-          ),
-          FilledButton(
-            onPressed: _busy ? null : _submit,
-            child: _busy
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : Text(_creating ? 'Sign up' : 'Sign in'),
-          ),
-        ],
-      );
+      ),
+      actions: [
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () => _goTo(step == _AuthStep.create
+                  ? _AuthStep.signIn
+                  : step == _AuthStep.signIn
+                      ? _AuthStep.create
+                      : _AuthStep.signIn),
+          child: Text(switch (step) {
+            _AuthStep.create => 'I already have an account',
+            _AuthStep.signIn => 'Create account',
+            _ => 'Back to sign in',
+          }),
+        ),
+        FilledButton(
+          onPressed: _busy ? null : _submit,
+          child: _busy
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(submitLabel),
+        ),
+      ],
+    );
+  }
 }
 
 class _AccountPage extends StatefulWidget {

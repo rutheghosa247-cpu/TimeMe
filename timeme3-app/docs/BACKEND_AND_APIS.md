@@ -1,11 +1,13 @@
 # TimeMe APIs and backend
 
-**Prepared:** 29 November 2026  
+**Updated:** 11 December 2026  
 **Scope:** `timeme3-app` only
 
 ## Current deployment status
 
-The Flutter client and Supabase backend code are implemented in this project, but no Supabase or Firebase project is connected in this workspace. Real signup, cloud sync, account export/deletion, and closed-app push alerts become live after project configuration and deployment. Until then, the app remains usable locally; accounts are unavailable and notifications are on-device only.
+TimeMe's backend is its own API, `timeme-api`, in [`server/`](../server/). It runs on the itecony VPS behind nginx at `https://api-v1-timeme.itecony.net` and stores data in the VPS's Postgres. It replaced the earlier Supabase design, which was never deployed, so no data was migrated.
+
+Without `TIMEME_API_URL` in `backend.json`, the app runs local-only: accounts, cloud sync and server weather alerts are unavailable.
 
 ## System relationship
 
@@ -13,136 +15,119 @@ The Flutter client and Supabase backend code are implemented in this project, bu
 flowchart LR
   App[TimeMe Flutter app]
   Local[(SharedPreferences local cache)]
-  Auth[Supabase Auth]
-  DB[(Supabase Postgres)]
-  Export[Export Edge Function]
-  Delete[Delete Edge Function]
-  Cron[Supabase Cron every 15 min]
+  Secure[(Secure storage: refresh token)]
+  Nginx[nginx: api-v1-timeme.itecony.net]
+  API[timeme-api, Node on pm2]
+  DB[(Postgres: timeme)]
+  SMTP[SMTP mail server]
   Weather[Open-Meteo]
-  Push[Weather alert Edge Function]
   FCM[Firebase Cloud Messaging]
   Device[Android, iOS, or Web device]
   OSM[OpenStreetMap tiles and Nominatim]
   Route[OpenStreetMap routing service]
 
   App <--> Local
-  App <-->|signup, sign-in, password reset, session| Auth
-  App <-->|RLS-protected profile and account snapshot| DB
-  App -->|authorized JSON export| Export
-  App -->|authorized account deletion| Delete
-  Export --> DB
-  Delete --> Auth
-  DB -->|15 minute schedule| Cron
-  Cron -->|shared-secret request| Push
-  Push -->|weather query by latest opted-in location| Weather
-  Push -->|notification request| FCM
+  App <--> Secure
+  App <-->|HTTPS JSON, bearer token| Nginx
+  Nginx --> API
+  API <--> DB
+  API -->|6-digit codes| SMTP
+  API -->|every 15 min: weather at opted-in locations| Weather
+  API -->|weather-change notification| FCM
   FCM --> Device
-  Device -->|push token and opted-in latest location| DB
   App -->|map tiles and place text| OSM
   App -->|route coordinates| Route
   App -->|foreground weather query| Weather
 ```
 
-Supabase is the app's account/data backend. Firebase is used only as the push delivery channel. OpenStreetMap, its geocoder/routing service, and Open-Meteo are independent third-party APIs called directly by the app or scheduled weather function.
+The API is the only thing that talks to the database. Firebase is used only to deliver push notifications. OpenStreetMap, its geocoder and routing service, and Open-Meteo are third-party APIs called directly by the app.
 
 ## API inventory
 
-### Supabase Auth
+All endpoints take and return JSON. Errors look like `{"error": "<code>", "message": "<text for users>"}`. Endpoints under `/v1/me` need `Authorization: Bearer <access token>` and only ever touch the signed-in user's rows.
 
-**Caller:** Flutter `supabase_flutter`. **Endpoints:** signup `POST /auth/v1/signup`; email/password sign-in `POST /auth/v1/token?grant_type=password`; session refresh `POST /auth/v1/token?grant_type=refresh_token`; sign-out `POST /auth/v1/logout`; password reset `POST /auth/v1/recover`; password update `PUT /auth/v1/user`. **Data:** email and password over TLS, plus display name at signup. **Relationship:** Auth creates the identity used by database policies. The SDK restores sessions and refreshes tokens. With email confirmation enabled, signup returns no session until the user confirms their address.
+### Accounts: `/v1/auth/*`
 
-### Supabase PostgREST
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/auth/signup` `{email, password, display_name}` | Creates the account. With SMTP configured it answers `{status: "verification_required"}` and emails a code; without SMTP it answers `{status: "signed_in", session}`. |
+| `POST /v1/auth/verify-email` `{email, code}` | Confirms the email with the 6-digit code; returns a session. |
+| `POST /v1/auth/resend-code` `{email}` | Sends a new verification code. Always `202`. |
+| `POST /v1/auth/login` `{email, password}` | Returns a session. `403 email_not_verified` (and a fresh code) if the email isn't confirmed yet. |
+| `POST /v1/auth/password/forgot` `{email}` | Emails a reset code. Always `202`, so it doesn't reveal which emails exist. `503` without SMTP. |
+| `POST /v1/auth/password/reset` `{email, code, password}` | Sets the new password, signs out every other device, returns a session. |
+| `POST /v1/auth/password/change` `{current_password, password}` | Signed-in password change; other devices are signed out. |
+| `POST /v1/auth/refresh` `{refresh_token}` | Swaps a refresh token for a new pair. Each refresh token works once. |
+| `POST /v1/auth/logout` `{refresh_token}` | Ends that session. |
+| `GET /v1/auth/user` | The signed-in user. |
 
-**Caller:** Flutter client. **Endpoints:** `/rest/v1/profiles`, `/rest/v1/user_data`, and `/rest/v1/push_devices` for select/upsert/delete operations. **Data:** profile, trips, active trip, settings, transport choice, push token, and optional current location. **Relationship:** Each request is authenticated; row-level security restricts every row to `auth.uid() = user_id`.
+A session is `{access_token, refresh_token, expires_in, user: {id, email, email_verified}}`. Access tokens are HS256 JWTs valid for 15 minutes. Refresh tokens are random, valid for 60 days, and stored server-side only as SHA-256 hashes. Passwords are hashed with scrypt. Codes expire after 15 minutes and stop working after 5 wrong guesses. Sign-in, sign-up and code endpoints are limited to 10 requests per minute per IP address; everything else to 300.
 
-### `export-my-data` Edge Function
+### Account data: `/v1/me/*`
 
-**Caller:** Flutter client, `POST /functions/v1/export-my-data` with the user's bearer token. **Data:** Supabase access token. **Relationship:** Verifies the caller, reads only their account/profile/snapshot/device records using server credentials, and returns JSON for sharing.
+| Endpoint | Purpose |
+|---|---|
+| `GET` / `PUT /v1/me/profile` | Display name and daily goal. |
+| `GET /v1/me/data` | The cloud copy: `{trips, active_trip, settings, selected_mode}`, newest trip first; `{data: null}` for a new account. |
+| `PUT /v1/me/data` | Replaces the cloud copy with the app's. Trips missing from the upload are deleted; unchanged trips aren't rewritten. |
+| `PUT /v1/me/weather-location` `{enabled, latitude, longitude}` | Latest location for server weather alerts; `enabled: false` clears it. |
+| `PUT` / `DELETE /v1/me/push-devices` | Registers this device's FCM token / removes all of the account's tokens. |
+| `GET /v1/me/export` | Everything stored about the account, as a JSON download. |
+| `DELETE /v1/me` | Deletes the account; foreign keys remove every related row. |
+| `GET /v1/health` | Liveness check (also checks the database). |
 
-### `delete-my-account` Edge Function
+### Server weather alerts
 
-**Caller:** Flutter client, `POST /functions/v1/delete-my-account` with the user's bearer token. **Data:** Supabase access token. **Relationship:** Verifies the caller and deletes that Auth user. Foreign-key cascades remove profile, synced data, and registered push tokens; the app then removes local account records.
+Inside the API process, every 15 minutes. For each user with weather alerts on and a location less than two hours old, it fetches current weather from Open-Meteo. If the weather changed meaningfully since the last check, it sends a push through FCM. Change means a new weather code, rain starting or stopping, a 5 °C swing or 20 km/h more wind. Tokens that FCM reports as invalid are deleted. The job is off until the Firebase service account is set in the server's `.env`.
 
-### `weather-alerts` Edge Function
+### Third-party APIs called by the app
 
-**Caller:** Supabase Cron invokes `POST /functions/v1/weather-alerts` every 15 minutes with an `x-cron-secret`. **Data:** A shared secret; the function then reads opted-in subscriptions and latest locations. **Relationship:** Skips locations older than two hours, queries weather, compares the previous snapshot, and pushes only on a detected change. JWT verification is disabled for this function, which checks its own high-entropy secret.
-
-### Open-Meteo Forecast API
-
-**Caller:** Flutter while in the foreground and the scheduled Edge Function while the app may be closed. **Endpoint:** `GET https://api.open-meteo.com/v1/forecast`. **Data:** Latitude/longitude and fields for current temperature, precipitation, weather code, and wind. **Relationship:** Provides current weather for display and scheduled change checks. No TimeMe server proxy is used.
-
-### OpenStreetMap tile server
-
-**Caller:** `flutter_map` directly requests `https://tile.openstreetmap.org/{z}/{x}/{y}.png`. **Data:** Tile coordinates derived from the map view. **Relationship:** Draws the street map and requires OpenStreetMap attribution.
-
-### Nominatim geocoder
-
-**Caller:** Flutter client, `GET https://nominatim.openstreetmap.org/search`. **Data:** User-entered place text. **Relationship:** Returns place names and coordinates for map search; the search text is sent to this external service.
-
-### `routing.openstreetmap.de`
-
-**Caller:** Flutter client, `GET /routed-{foot,bike,car}/route/v1/driving/{coordinates}`. **Data:** Origin and destination coordinates and route preferences. **Relationship:** Returns route geometry, duration, distance, and steps. Walking, cycling, car/Okada, and bus map to the service's foot/bike/car profiles.
-
-### Firebase Cloud Messaging HTTP v1
-
-**Caller:** Weather Edge Function, `POST https://fcm.googleapis.com/v1/projects/{project}/messages:send`. **Data:** FCM device token and weather notification title/body. **Relationship:** Delivers remote notifications via Android, Apple Push Notification service (through Firebase), or Web Push. Service-account credentials stay in Edge Function secrets.
-
-### Device location, motion, and local notifications
-
-**Caller:** Flutter plugins use Android/iOS/Web platform services. **Data:** Location and motion signals remain on the device except for the weather-alert location described below. **Relationship:** Supports trip tracking and local notifications. These are platform APIs, not TimeMe backend endpoints.
+- **Open-Meteo** `GET https://api.open-meteo.com/v1/forecast`: current weather while the app is open.
+- **OpenStreetMap tiles** `https://tile.openstreetmap.org/{z}/{x}/{y}.png`: the map. Needs attribution.
+- **Nominatim** `GET https://nominatim.openstreetmap.org/search`: place search. Sends the typed text.
+- **routing.openstreetmap.de** `GET /routed-{foot,bike,car}/route/v1/driving/{coordinates}`: routes and free-flow ETAs. Walking, cycling and car/Okada/bus map to foot, bike and car.
 
 ## Data storage and sync
 
-### Local cache
+### On the device
 
-`SharedPreferences` keeps trips, active trip, settings, profile, and transport selection on the device. Local writes happen first. If the cloud is unavailable, the local copy remains usable and TimeMe reports a sync problem.
+`SharedPreferences` keeps trips, active trip, settings, profile and transport selection. Local writes happen first; if the API is unreachable the app keeps working and reports a sync problem. The refresh token and the user's id and email are kept in platform secure storage (`flutter_secure_storage`). The access token lives only in memory.
 
-### Supabase tables
+### Postgres tables ([`server/migrations/`](../server/migrations/))
 
-- `profiles`: auth user ID, display name, daily goal, and timestamps.
-- `user_data`: trip history, active trip, settings, selected transport mode, and weather-alert state/location/snapshot.
-- `push_devices`: FCM token and platform for each signed-in device.
+- `users`: id, email (unique, case-insensitive), scrypt password hash, verification time.
+- `sessions`: hashed refresh tokens with expiry and user agent.
+- `auth_codes`: one pending code per user and purpose, hashed, with an attempt counter.
+- `profiles`: display name and daily goal.
+- `user_data`: active trip, settings, selected mode, weather-alert state and latest location.
+- `trips`: one row per trip. `data` holds the app's trip JSON unchanged. Mode, start/end time, duration and start/end coordinates are copied into columns so trips can be queried and aggregated (roadmap step 8).
+- `push_devices`: FCM token and platform per device.
 
-After a new account is created, existing local trips are uploaded. When signing into an account with cloud data, TimeMe merges locally held trip IDs with cloud trips (cloud version wins on duplicate IDs); account settings and profile come from the cloud. Subsequent trip, active-trip, settings, and mode changes update the local cache and cloud snapshot.
-
-RLS is enabled on every public table. Anonymous users have no table privileges. Signed-in users can access only rows whose `user_id` matches their verified Supabase Auth ID. Edge Functions use service credentials only after verifying the request's access token, then explicitly filter by that verified user ID.
+After a new account is created, existing local trips are uploaded. When signing in to an account with cloud data, the app merges local and cloud trips (cloud wins on duplicate ids). Settings and profile come from the cloud.
 
 ## Weather location and notification privacy
 
-Remote weather alerts require a signed-in user to enable **Weather change alerts**, grant notification permission, and register an FCM token. While enabled, the app sends one latest device location to `user_data` at most once every 15 minutes. It does not upload the continuous GPS trail. The scheduled function ignores a location older than two hours. Turning alerts off clears the stored coordinates and removes the account's push-device token registrations. Account deletion cascades the remaining records.
+Remote weather alerts require a signed-in user to turn on **Weather change alerts**, allow notifications and register an FCM token. While on, the app sends its latest location at most every 15 minutes, never a continuous trail. The server ignores locations older than two hours. Turning alerts off clears the stored location and last weather snapshot, and removes the account's push tokens. Deleting the account removes everything.
 
-With no Firebase setup, the app can still show weather and issue local notifications while running. Closed-app alerts need the scheduled function, Firebase project/service-account secrets, and platform push configuration (APNs for iOS and VAPID/service worker for Web).
+## Code
 
-## Backend files
+- `lib/backend.dart`: `TimeMeBackend`, the API client: session storage and refresh, accounts, sync, export/delete. Also `FirebaseSetup`.
+- `server/src/`: the API (Fastify on Node 22, `pg`). `routes/auth.ts`, `routes/me.ts`, `weather.ts`, `fcm.ts`, `mail.ts`.
+- `server/migrations/*.sql`: schema; applied in order by `npm run migrate`. Never edit an applied file: add a new one.
+- `server/test/`: unit tests, plus end-to-end API tests that need a `_test` Postgres database (`TEST_DATABASE_URL`).
+- `server/deploy/`: VPS setup and deploy scripts, nginx site and pm2 config (see `server/README.md`).
+- `backend.json.example`: client configuration template. Copy to the ignored `backend.json`.
 
-- `lib/backend.dart`: Supabase client, auth, profile/snapshot persistence, export/delete calls, and Firebase runtime configuration.
-- `supabase/migrations/202611290001_initial_backend.sql`: tables, constraints, foreign keys, grants, RLS policies, and profile-creation trigger.
-- `supabase/functions/export-my-data`: authenticated server-side export.
-- `supabase/functions/delete-my-account`: authenticated account deletion.
-- `supabase/functions/weather-alerts`: scheduled Open-Meteo checks and FCM delivery.
-- `supabase/schedules/weather-alerts.sql`: 15-minute Cron job using secret values in Vault.
-- `backend.json.example`: public client configuration template. Copy to ignored `backend.json`; do not put Supabase service-role or Firebase service-account secrets here.
+## Configuration
 
-## Setup needed to activate it
+**App** (`backend.json`, public values only): `TIMEME_API_URL`, and the Firebase app options for push.
 
-1. Create a Supabase project, enable email/password Auth and email confirmation, and allow redirects `timeme://login-callback/` plus the local/production web origins.
-2. Link the Supabase CLI to the project, run `supabase db push`, and deploy the three Edge Functions. Set the weather function's `CRON_SECRET`, Firebase project ID, service-account email, and private key as Edge Function secrets.
-3. Create Android/iOS/Web apps in Firebase. Put only the public Firebase app options and Supabase URL/publishable key in the local `backend.json`. Replace the public Firebase config placeholders in `web/firebase-messaging-sw.js`; add the web VAPID key.
-4. Upload an APNs authentication key in Firebase for iOS. For Web, serve the app over HTTPS outside localhost and register the Firebase messaging service worker.
-5. Store the Supabase URL and matching cron secret in Supabase Vault, then run `supabase/schedules/weather-alerts.sql` in the SQL editor.
-6. Run `flutter pub get` and start Flutter with `--dart-define-from-file=backend.json`.
+**Server** (`/home/deploy/apps/TimeMe/shared/.env` on the VPS, readable by `deploy` only, never committed):
 
-Do not ship `backend.json`, the Firebase service-account private key, or the Supabase service-role key. The Supabase publishable key and Firebase client options are public app configuration; RLS and Edge Function authorization are the security boundary.
+- `DATABASE_URL`, `JWT_SECRET`, `HOST`, `PORT`, `CORS_ORIGINS`
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, `MAIL_FROM`: until set, sign-up skips email verification and password reset is unavailable.
+- `FCM_PROJECT_ID`, `FCM_CLIENT_EMAIL`, `FCM_PRIVATE_KEY`: until set, server weather alerts are off.
 
 ## APIs deliberately left direct
 
-The map tile, search, routing, and foreground weather calls remain direct to their existing providers. TimeMe does not currently proxy them, cache them, enforce per-user quotas, or monitor provider usage. Those controls can be added later if traffic volume, provider terms, or reliability requirements call for them. Do not send third-party service credentials from the app if a provider later introduces private API keys; put those calls behind a server function instead.
-
-## References
-
-- [Supabase Flutter quickstart](https://supabase.com/docs/guides/getting-started/quickstarts/flutter)
-- [Supabase Flutter user management tutorial](https://supabase.com/docs/guides/getting-started/tutorials/with-flutter)
-- [Supabase Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security)
-- [Supabase scheduled Edge Functions](https://supabase.com/docs/guides/functions/schedule-functions)
-- [Supabase push notification example](https://supabase.com/docs/guides/functions/examples/push-notifications?platform=fcm)
-- [Firebase Messaging for Flutter](https://firebase.google.com/docs/cloud-messaging/flutter/client)
+Map tiles, search, routing and foreground weather go straight from the app to their providers. TimeMe doesn't proxy, cache or rate-limit them. If a provider later needs a private API key (for example a traffic-aware routing service), put that call behind the TimeMe API so the key never ships in the app.

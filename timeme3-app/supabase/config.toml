@@ -1,8 +1,0 @@
-[functions.export-my-data]
-verify_jwt = true
-
-[functions.delete-my-account]
-verify_jwt = true
-
-[functions.weather-alerts]
-verify_jwt = false

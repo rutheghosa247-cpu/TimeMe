@@ -1,6 +1,5 @@
 {
-  "SUPABASE_URL": "https://<project-ref>.supabase.co",
-  "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_replace_me",
+  "TIMEME_API_URL": "https://api-v1-timeme.itecony.net",
   "FIREBASE_API_KEY": "replace_me",
   "FIREBASE_PROJECT_ID": "replace_me",
   "FIREBASE_SENDER_ID": "replace_me",
