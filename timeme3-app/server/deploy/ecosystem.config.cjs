@@ -12,6 +12,8 @@ module.exports = {
       max_memory_restart: '250M',
       out_file: '/home/deploy/apps/TimeMe/logs/api.out.log',
       error_file: '/home/deploy/apps/TimeMe/logs/api.err.log',
+      // Keep fixed log names (pm2 otherwise appends the process id).
+      merge_logs: true,
       time: true,
       env: {
         NODE_ENV: 'production',
