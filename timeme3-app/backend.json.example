@@ -1,0 +1,11 @@
+{
+  "SUPABASE_URL": "https://<project-ref>.supabase.co",
+  "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_replace_me",
+  "FIREBASE_API_KEY": "replace_me",
+  "FIREBASE_PROJECT_ID": "replace_me",
+  "FIREBASE_SENDER_ID": "replace_me",
+  "FIREBASE_ANDROID_APP_ID": "1:replace_me:android:replace_me",
+  "FIREBASE_IOS_APP_ID": "1:replace_me:ios:replace_me",
+  "FIREBASE_WEB_APP_ID": "1:replace_me:web:replace_me",
+  "FIREBASE_WEB_VAPID_KEY": "replace_me"
+}

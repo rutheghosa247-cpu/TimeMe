@@ -1,0 +1,6 @@
+/backend.json
+/android/app/google-services.json
+/ios/Runner/GoogleService-Info.plist
+
+# Kotlin build cache
+/android/.kotlin/

@@ -4,7 +4,8 @@ publish_to: none
 version: 1.0.0+1
 
 environment:
-  sdk: '>=3.3.0 <4.0.0'
+  sdk: '>=3.12.0 <4.0.0'
+  flutter: '>=3.44.0'
 
 dependencies:
   flutter:
@@ -19,6 +20,10 @@ dependencies:
   sensors_plus: 7.1.1
   share_plus: ^10.1.4
   shared_preferences: ^2.3.3
+  supabase_flutter: ^2.18.3
+  firebase_core: ^5.2.0
+  firebase_messaging: ^17.1.0
+  pdf: ^3.13.1
 
 dev_dependencies:
   flutter_test:
@@ -29,3 +34,34 @@ flutter:
   uses-material-design: true
   assets:
     - assets/timeme-splash.png
+  # Brand typefaces (SIL Open Font License; see assets/fonts/OFL-*.txt).
+  # Roles are documented in lib/theme/app_fonts.dart.
+  fonts:
+    - family: Oswald
+      fonts:
+        - asset: assets/fonts/Oswald-400.ttf
+        - asset: assets/fonts/Oswald-500.ttf
+          weight: 500
+        - asset: assets/fonts/Oswald-600.ttf
+          weight: 600
+        - asset: assets/fonts/Oswald-700.ttf
+          weight: 700
+    - family: NotoSerifDisplayExtraCondensed
+      fonts:
+        - asset: assets/fonts/NotoSerifDisplay-ExtraCondensed-400.ttf
+        - asset: assets/fonts/NotoSerifDisplay-ExtraCondensed-600.ttf
+          weight: 600
+        - asset: assets/fonts/NotoSerifDisplay-ExtraCondensed-700.ttf
+          weight: 700
+        - asset: assets/fonts/NotoSerifDisplay-ExtraCondensed-600-Italic.ttf
+          weight: 600
+          style: italic
+    - family: NotoSerif
+      fonts:
+        - asset: assets/fonts/NotoSerif-400.ttf
+        - asset: assets/fonts/NotoSerif-400-Italic.ttf
+          style: italic
+        - asset: assets/fonts/NotoSerif-600.ttf
+          weight: 600
+        - asset: assets/fonts/NotoSerif-700.ttf
+          weight: 700

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Launch screen colour: Mist in light mode (Night Teal in values-night). -->
+    <color name="launch_background">#E5E1E1</color>
+    <color name="launch_background_light">#E5E1E1</color>
+    <color name="launch_background_dark">#0E2426</color>
+</resources>

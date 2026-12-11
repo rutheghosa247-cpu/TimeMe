@@ -1,35 +1,62 @@
-# TimeMe
+# TimeMe Flutter app
 
-TimeMe is a Flutter app for measuring travel time between locations. Trip history, settings, and the optional profile are saved locally on the device.
+TimeMe tracks trips locally and can sync an authenticated account to Supabase. Email/password authentication, cloud backups, account export/deletion, and scheduled weather notifications are supported by the backend setup in `supabase/`.
 
-## Flutter setup
+## Run the app
 
-Install Flutter and the platform toolchains for Android, iOS, or web. From this directory:
+1. Copy `backend.json.example` to `backend.json` and fill in the public Supabase and Firebase app configuration. `backend.json` is ignored by Git.
+2. Run `flutter pub get`.
+3. Run the app with the local configuration file:
+
+   ```powershell
+   flutter run -d edge --web-port=8080 --dart-define-from-file=backend.json
+   ```
+
+For Android or iOS, replace `edge` with the Flutter device ID. The app still starts without configuration, but account features remain unavailable and weather notifications stay local-only.
+
+## Configure Supabase
+
+Create a Supabase project, enable email/password authentication, and configure email confirmation and password reset email templates. Add the app redirects to Authentication URL Configuration:
+
+- `timeme://login-callback/` for Android and iOS
+- Your web app origin, such as `http://localhost:8080`, for local web development
+
+Then link the project and deploy the migration and account functions:
 
 ```powershell
-flutter pub get
-flutter run
+supabase login
+supabase link --project-ref <project-ref>
+supabase db push
+supabase functions deploy export-my-data
+supabase functions deploy delete-my-account
+supabase functions deploy weather-alerts --no-verify-jwt
 ```
 
-Android and iOS project folders are included. The main app is Flutter, and its entry point is `lib/main.dart`.
+Copy the project URL and publishable key from the Supabase dashboard into `backend.json`. Never put the service role key in the Flutter app.
 
-## Visual palette
+The database migration enables row-level security for profiles, trips/settings snapshots, and push-device tokens. Account export and deletion functions verify the caller's session before using server privileges. The weather function accepts only a shared cron secret and uses the server-side service role key.
 
-TimeMe uses navy `#061A39` and white `#FFFFFF` surfaces, green `#56CC33` and red `#D22F2F` trip markers, gold `#FFC24B` and `#FFC146` highlights, muted blue-gray `#94A7BF`, blue `#6BA6FC`, and orange `#FD9C50`.
+## Configure remote weather notifications
+
+1. Create a Firebase project with Android, iOS, and/or Web apps. Copy its public app options into `backend.json`.
+2. For Web Push, copy the same public Firebase config into `web/firebase-messaging-sw.js` and add the Web Push VAPID key to `backend.json`.
+3. For iOS, enable Push Notifications for the app and upload an APNs authentication key to Firebase.
+4. In Supabase Edge Function secrets, set `FCM_PROJECT_ID`, `FCM_CLIENT_EMAIL`, `FCM_PRIVATE_KEY`, and a long random `CRON_SECRET`.
+5. In Supabase Vault, store the project URL as `timeme_project_url` and the exact same cron secret as `timeme_weather_cron_secret`.
+6. Run `supabase/schedules/weather-alerts.sql` in the Supabase SQL editor to schedule the 15-minute check.
+
+Remote weather alerts require a signed-in account, an enabled weather-alert setting, a registered push token, and a recent device location. TimeMe sends only the most recent location, at most once every 15 minutes while it changes materially. The server ignores locations older than two hours. Turning alerts off clears the saved coordinates and push tokens. Android and iOS local notifications continue to work without Firebase, but cannot alert while the app is closed.
+
+## API and backend overview
+
+See [`docs/BACKEND_AND_APIS.md`](docs/BACKEND_AND_APIS.md) for the system diagram, API inventory, stored data, privacy behavior, setup dependencies, and backend responsibilities. A PDF copy is provided at [`docs/BACKEND_AND_APIS.pdf`](docs/BACKEND_AND_APIS.pdf).
 
 ## Features
 
-- Show the live OpenStreetMap and trip controls together on the main screen.
-- Select Walking, Cycling, Okada, or Bus from the transport dropdown. Each mode has its own icon.
-- Start and stop manual trips, with elapsed time and saved start and end locations.
-- Use accelerometer and gyroscope signals together with GPS movement for automatic trip detection. Configure the 3, 5, or 10 minute auto-stop period.
-- Open a draggable Android floating map above other apps. TimeMe asks for Android's display-over-other-apps permission when the feature is first used.
-- Opt in to weather change alerts. The app checks current conditions near the device and shows the weather on the map.
-- Review trip history, weekly totals, and analytics; configure duration units and data retention; edit a local profile; export or delete trip records.
-- Search OpenStreetMap places and view approximate route estimates. Route estimates are informational and do not provide turn-by-turn navigation.
+- Live OpenStreetMap with trip controls and location search.
+- Walking, cycling, car/Okada, and bus trip modes.
+- Manual and automatic trip tracking, trip history, analytics, and reports.
+- Optional weather change alerts and Android floating map.
+- Local-first operation with optional Supabase account sync.
 
-## Location, weather, and privacy
-
-Location permission is requested when a location feature is used. Automatic tracking needs background location permission. Android uses a foreground location notification while tracking; iOS has the location background mode enabled. Mobile operating systems can still restrict updates, especially after the user force-quits the app. GPS movement remains the fallback when motion sensors are unavailable.
-
-Weather alerts are off by default. When enabled, TimeMe sends the current coordinates to Open-Meteo about every 15 minutes while the app is running. Place searches send the search text to OpenStreetMap's geocoder; route requests send origin and destination coordinates to the routing service. Map tiles, geocoding, route estimates, and weather updates use HTTPS and require internet access. Android cleartext traffic and arbitrary iOS loads are disabled. Trip timing and saved history remain on device.
+Location, map tiles, geocoding, routing, and weather use HTTPS. Trip and account data are stored on-device while signed out. Signed-in account data sync to Supabase under per-user database policies.
